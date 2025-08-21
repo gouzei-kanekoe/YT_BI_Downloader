@@ -123,7 +123,7 @@ def ensure_ffmpeg() -> Path:
     return FFMPEG_BIN_DIR
 
 # ---- 主流程 ----
-def choose_mode() -> str:
+def choose_mode() -> tuple[str, str]:
     print("請貼上影片網址（支援 YouTube / bilibili）。直接 Enter 離開。")
     url = input("> ").strip()
     if not url:

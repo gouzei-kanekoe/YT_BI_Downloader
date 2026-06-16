@@ -23,6 +23,8 @@ from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
 DOWNLOAD_FOLDER_NAME = "下載內容(DOWNLOADER)"
+SETTINGS_VERSION = 2
+SETTINGS_VERSION_KEY = "settings_version"
 FFMPEG_ZIP_URL = (
     "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/"
     "ffmpeg-master-latest-win64-gpl.zip"
@@ -69,6 +71,7 @@ def load_config():
 
 def save_config(config):
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    config[SETTINGS_VERSION_KEY] = SETTINGS_VERSION
     CONFIG_PATH.write_text(
         json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -133,7 +136,7 @@ if ($result -eq [System.Windows.Forms.DialogResult]::OK) {{
         return None
 
 
-def choose_download_folder(reason, existing_folder=None):
+def choose_download_folder(reason, existing_folder=None, reset_config=False):
     print(reason)
     selected = pick_base_folder("請選擇下載檔案要存放在哪個資料夾")
 
@@ -151,7 +154,7 @@ def choose_download_folder(reason, existing_folder=None):
         print(f"無法建立下載資料夾：{exc}")
         return existing_folder
 
-    config = load_config()
+    config = {} if reset_config else load_config()
     config["output_dir"] = str(download_folder)
     save_config(config)
     print(f"下載資料夾已設定為：{download_folder}")
@@ -160,6 +163,13 @@ def choose_download_folder(reason, existing_folder=None):
 
 def get_download_folder():
     config = load_config()
+
+    if config.get(SETTINGS_VERSION_KEY) != SETTINGS_VERSION:
+        return choose_download_folder(
+            "第一次開啟新版需要重新設定存檔位置。程式會重設舊設定，並在你選的地方建立「下載內容(DOWNLOADER)」。",
+            reset_config=True,
+        )
+
     saved = config.get("output_dir", "")
 
     if saved:

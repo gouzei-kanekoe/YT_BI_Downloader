@@ -1,209 +1,468 @@
 # -*- coding: utf-8 -*-
 """
-EZGrab — 單檔可執行版用的主程式
-- 第一次啟動：詢問下載資料夾，寫入使用者設定（不在程式旁邊，而在使用者設定路徑）
-- 每次啟動：貼網址 → 選 1(高畫質影片) / 2(高品質 MP3)
-- 自動確保 ffmpeg：若無則下載 Windows 64-bit 靜態版，解壓到快取資料夾並使用
-- 使用 yt_dlp (Python 套件) API，不依賴外部 yt-dlp.exe
+EZGrab - YouTube / bilibili downloader.
+
+This is intentionally a simple Windows console app. The only GUI element is the
+folder picker used to choose where downloaded files are stored.
 """
 
-import os
-import sys
+import base64
 import json
-import zipfile
+import os
 import shutil
+import subprocess
+import sys
 import tempfile
+import time
+import zipfile
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 
-import requests  # 會被打包進 exe
-from yt_dlp import YoutubeDL  # 會被打包進 exe
+import requests
+from yt_dlp import YoutubeDL
+from yt_dlp.utils import DownloadError
 
-# ---- 設定檔與快取位置（放在使用者資料夾，不和程式擺一起） ----
+DOWNLOAD_FOLDER_NAME = "下載內容(DOWNLOADER)"
+FFMPEG_ZIP_URL = (
+    "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/"
+    "ffmpeg-master-latest-win64-gpl.zip"
+)
+
+
 def get_app_dirs():
-    # Windows：%APPDATA%\EZGrab（設定） / %LOCALAPPDATA%\EZGrab\cache（快取）
-    base_config = Path(os.environ.get("APPDATA", Path.home())) / "EZGrab"
-    base_cache = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "EZGrab" / "cache"
-    base_config.mkdir(parents=True, exist_ok=True)
-    base_cache.mkdir(parents=True, exist_ok=True)
-    return base_config, base_cache
+    config_dir = Path(os.environ.get("APPDATA", Path.home())) / "EZGrab"
+    cache_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "EZGrab" / "cache"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return config_dir, cache_dir
+
 
 CONFIG_DIR, CACHE_DIR = get_app_dirs()
 CONFIG_PATH = CONFIG_DIR / "config.json"
-FFMPEG_BIN_DIR = CACHE_DIR / "ffmpeg" / "bin"  # 我們會把 ffmpeg.exe/ffprobe.exe 放這裡
+FFMPEG_BIN_DIR = CACHE_DIR / "ffmpeg" / "bin"
 
-# 永久有效的 Win64 靜態版 ffmpeg 下載鏈結（BtbN 維護的最新版）
-FFMPEG_ZIP_URL = "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip"
+
+def clear_screen():
+    if not sys.stdin.isatty():
+        return
+    os.system("cls" if os.name == "nt" else "clear")
+
+
+def pause(message="按 Enter 返回主畫面..."):
+    try:
+        input(f"\n{message}")
+    except (EOFError, KeyboardInterrupt):
+        print()
+
 
 def load_config():
-    if CONFIG_PATH.exists():
+    if not CONFIG_PATH.exists():
+        return {}
+
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+    return data if isinstance(data, dict) else {}
+
+
+def save_config(config):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_PATH.write_text(
+        json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def normalize_download_folder(selected_folder):
+    folder = Path(selected_folder).expanduser().resolve()
+    if folder.name == DOWNLOAD_FOLDER_NAME:
+        return folder
+    return folder / DOWNLOAD_FOLDER_NAME
+
+
+def pick_base_folder(title):
+    script = f"""
+Add-Type -AssemblyName System.Windows.Forms
+$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+$dialog.Description = @'
+{title}
+'@
+$dialog.ShowNewFolderButton = $true
+$result = $dialog.ShowDialog()
+if ($result -eq [System.Windows.Forms.DialogResult]::OK) {{
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($dialog.SelectedPath)
+    [Convert]::ToBase64String($bytes)
+}}
+"""
+    encoded_script = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    try:
+        completed = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-STA",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                encoded_script,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=300,
+            creationflags=creation_flags,
+        )
+    except Exception as exc:
+        print(f"無法開啟資料夾選擇視窗：{exc}")
+        return None
+
+    if completed.returncode != 0:
+        print("無法開啟資料夾選擇視窗，請稍後再試。")
+        return None
+
+    selected = completed.stdout.decode("ascii", errors="ignore").strip()
+    if not selected:
+        return None
+
+    try:
+        return base64.b64decode(selected.splitlines()[-1]).decode("utf-8")
+    except Exception as exc:
+        print(f"無法讀取選擇的資料夾：{exc}")
+        return None
+
+
+def choose_download_folder(reason, existing_folder=None):
+    print(reason)
+    selected = pick_base_folder("請選擇下載檔案要存放在哪個資料夾")
+
+    if not selected:
+        if existing_folder:
+            print("沒有更改儲存位置，會繼續使用原本的資料夾。")
+            return existing_folder
+        print("沒有選擇資料夾，程式已結束。")
+        return None
+
+    download_folder = normalize_download_folder(selected)
+    try:
+        download_folder.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"無法建立下載資料夾：{exc}")
+        return existing_folder
+
+    config = load_config()
+    config["output_dir"] = str(download_folder)
+    save_config(config)
+    print(f"下載資料夾已設定為：{download_folder}")
+    return download_folder
+
+
+def get_download_folder():
+    config = load_config()
+    saved = config.get("output_dir", "")
+
+    if saved:
+        download_folder = Path(saved).expanduser()
         try:
-            return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        except Exception:
+            download_folder.mkdir(parents=True, exist_ok=True)
+            return download_folder.resolve()
+        except OSError:
             pass
-    return {}
 
-def save_config(cfg: dict):
-    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    return choose_download_folder(
+        "第一次使用需要先選擇存檔位置。程式會在你選的地方建立「下載內容(DOWNLOADER)」。"
+    )
 
-def ask_output_dir(cfg: dict) -> Path:
-    out = cfg.get("output_dir", "").strip()
-    if out and Path(out).exists():
-        return Path(out)
-    print("第一次使用：請輸入要儲存下載檔案的資料夾路徑（可輸入新路徑，會自動建立）：")
-    while True:
-        p = input("> ").strip().strip('"')
-        if not p:
-            print("未輸入路徑，已取消。")
-            sys.exit(0)
-        p = Path(os.path.abspath(os.path.expanduser(p)))
-        try:
-            p.mkdir(parents=True, exist_ok=True)
-            cfg["output_dir"] = str(p)
-            save_config(cfg)
-            print(f"✅ 已記住下載資料夾：{p}\n")
-            return p
-        except Exception as e:
-            print(f"無法建立資料夾：{e}，請再試一次。")
 
-# ---- 下載/解壓工具 ----
-def download_with_progress(url: str, dest: Path):
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with requests.get(url, stream=True, timeout=60) as r:
-        r.raise_for_status()
-        total = int(r.headers.get("content-length", 0))
+def open_folder(folder):
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(folder))
+        return True
+    except OSError as exc:
+        print(f"無法打開下載資料夾：{exc}")
+        return False
+
+
+def download_with_progress(url, destination):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with requests.get(url, stream=True, timeout=60) as response:
+        response.raise_for_status()
+        total = int(response.headers.get("content-length", 0))
         done = 0
-        chunk = 1024 * 256
-        with open(dest, "wb") as f:
-            for blk in r.iter_content(chunk_size=chunk):
-                if blk:
-                    f.write(blk)
-                    done += len(blk)
-                    if total:
-                        pct = done * 100 // total
-                        print(f"\r下載中… {pct}%", end="", flush=True)
-    print("\r下載完成。         ")
 
-def ensure_ffmpeg() -> Path:
-    """確保 FFMPEG_BIN_DIR 下有 ffmpeg.exe/ffprobe.exe；若沒有就下載與解壓。回傳 bin 目錄路徑。"""
-    ff = FFMPEG_BIN_DIR / "ffmpeg.exe"
-    fp = FFMPEG_BIN_DIR / "ffprobe.exe"
-    if ff.exists() and fp.exists():
+        with open(destination, "wb") as file:
+            for block in response.iter_content(chunk_size=1024 * 256):
+                if not block:
+                    continue
+
+                file.write(block)
+                done += len(block)
+                if total:
+                    percent = done * 100 // total
+                    print(f"\r正在準備 ffmpeg：{percent}%", end="", flush=True)
+
+    print("\rffmpeg 準備完成。          ")
+
+
+def ensure_ffmpeg():
+    ffmpeg = FFMPEG_BIN_DIR / "ffmpeg.exe"
+    ffprobe = FFMPEG_BIN_DIR / "ffprobe.exe"
+    if ffmpeg.exists() and ffprobe.exists():
         return FFMPEG_BIN_DIR
 
-    print("未偵測到 ffmpeg，正在下載 Windows 64-bit 靜態版（僅首次）…")
+    print("第一次轉檔需要準備 ffmpeg，請稍候...")
     zip_path = CACHE_DIR / "ffmpeg.zip"
+
     try:
         download_with_progress(FFMPEG_ZIP_URL, zip_path)
-        # 解壓到臨時資料夾，再把 bin/* 拷到 FFMPEG_BIN_DIR
-        with zipfile.ZipFile(zip_path, "r") as z:
-            with tempfile.TemporaryDirectory() as td:
-                z.extractall(td)
-                # 找出含有 bin\ffmpeg.exe 的資料夾
-                td_path = Path(td)
-                candidates = list(td_path.rglob("bin/ffmpeg.exe"))
+        with zipfile.ZipFile(zip_path, "r") as archive:
+            with tempfile.TemporaryDirectory() as temp_dir:
+                archive.extractall(temp_dir)
+                candidates = list(Path(temp_dir).rglob("bin/ffmpeg.exe"))
                 if not candidates:
-                    candidates = list(td_path.rglob("bin\\ffmpeg.exe"))
-                if not candidates:
-                    raise RuntimeError("壓縮檔中找不到 ffmpeg.exe")
-                src_bin = candidates[0].parent
+                    raise RuntimeError("壓縮檔裡找不到 ffmpeg.exe。")
+
+                source_bin = candidates[0].parent
                 FFMPEG_BIN_DIR.mkdir(parents=True, exist_ok=True)
-                # 複製 ffmpeg.exe/ffprobe.exe
                 for name in ("ffmpeg.exe", "ffprobe.exe"):
-                    src = src_bin / name
-                    if src.exists():
-                        shutil.copy2(src, FFMPEG_BIN_DIR / name)
-        print("✅ ffmpeg 準備完成。\n")
+                    source = source_bin / name
+                    if source.exists():
+                        shutil.copy2(source, FFMPEG_BIN_DIR / name)
+
+        if not ffmpeg.exists() or not ffprobe.exists():
+            raise RuntimeError("ffmpeg 檔案沒有正確準備完成。")
+
+        return FFMPEG_BIN_DIR
+    except Exception as exc:
+        raise RuntimeError(
+            "無法準備 ffmpeg。請確認網路正常，或稍後再試。"
+        ) from exc
     finally:
         try:
             if zip_path.exists():
                 zip_path.unlink()
-        except Exception:
+        except OSError:
             pass
 
-    return FFMPEG_BIN_DIR
 
-# ---- 主流程 ----
-def choose_mode() -> str:
-    print("請貼上影片網址（支援 YouTube / bilibili）。直接 Enter 離開。")
-    url = input("> ").strip()
-    if not url:
-        print("已取消。")
-        sys.exit(0)
+class QuietLogger:
+    def __init__(self):
+        self.messages = []
 
-    print("\n選擇下載類型：")
-    print("  1) 高畫質影片（自動合併最佳畫質 + 音訊）")
-    print("  2) 高品質音源（轉 MP3）")
+    def debug(self, message):
+        pass
+
+    def warning(self, message):
+        self.messages.append(str(message))
+
+    def error(self, message):
+        self.messages.append(str(message))
+
+
+class ProgressPrinter:
+    def __init__(self):
+        self.last_update = 0.0
+
+    def hook(self, status):
+        now = time.time()
+        if status.get("status") == "finished":
+            print("\r下載完成，正在整理檔案...          ")
+            return
+
+        if status.get("status") != "downloading" or now - self.last_update < 0.4:
+            return
+
+        self.last_update = now
+        total = status.get("total_bytes") or status.get("total_bytes_estimate") or 0
+        downloaded = status.get("downloaded_bytes") or 0
+        if total:
+            percent = downloaded * 100 / total
+            print(f"\r下載中：{percent:5.1f}%", end="", flush=True)
+        else:
+            mb = downloaded / 1024 / 1024
+            print(f"\r下載中：{mb:.1f} MB", end="", flush=True)
+
+
+def ask_download_type():
+    print("\n請選擇下載格式：")
+    print("1. 影片")
+    print("2. 音樂 MP3")
+    print("0. 返回主畫面")
     choice = input("> ").strip()
-    if choice not in ("1", "2"):
-        print("無效選項。")
-        sys.exit(0)
-    return url, choice
 
-def run():
-    # 僅支援 Windows（ffmpeg 自動下載網址為 Win64）
-    if os.name != "nt":
-        print("這個單檔版目前僅針對 Windows 打包與自動安裝 ffmpeg。")
-        sys.exit(1)
+    if choice == "0":
+        return None
+    if choice in ("1", "2"):
+        return choice
 
-    cfg = load_config()
-    out_dir = ask_output_dir(cfg)
+    print("選項不正確。")
+    return None
 
-    url, choice = choose_mode()
 
-    # 下載設定
-    ydl_opts = {
-        "outtmpl": str(out_dir / "%(title)s.%(ext)s"),
-        "noplaylist": False,       # 貼到播放清單就整份跑；若想只抓單支可改 True
+def build_ydl_options(download_folder, choice, logger, progress):
+    options = {
+        "outtmpl": str(download_folder / "%(title)s.%(ext)s"),
+        "noplaylist": False,
         "nocheckcertificate": True,
         "windowsfilenames": True,
         "consoletitle": True,
-        "noprogress": False,
+        "quiet": True,
+        "no_warnings": True,
         "nopart": False,
-        "http_headers": {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
-        },
         "nooverwrites": False,
         "writethumbnail": False,
-        "postprocessor_args": [],
-        "merge_output_format": "mp4",  # 視訊合併時常見容器
+        "merge_output_format": "mp4",
+        "logger": logger,
+        "progress_hooks": [progress.hook],
+        "http_headers": {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+        },
     }
 
+    ffmpeg_bin = ensure_ffmpeg()
+    options["ffmpeg_location"] = str(ffmpeg_bin)
+
     if choice == "1":
-        # 高畫質影片（最佳視訊 + 最佳音訊；必要時合併成 mp4/mkv）
-        ydl_opts.update({
-            "format": "bestvideo*+bestaudio/best",
-        })
+        options["format"] = "bestvideo*+bestaudio/best"
     else:
-        # 高品質音源（轉 mp3，需要 ffmpeg）
-        ffbin = ensure_ffmpeg()
-        ydl_opts.update({
-            "format": "bestaudio/best",
-            "postprocessors": [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "0",  # 0 = 最高
-                }
-            ],
-            "ffmpeg_location": str(ffbin),
-        })
+        options.update(
+            {
+                "format": "bestaudio/best",
+                "postprocessors": [
+                    {
+                        "key": "FFmpegExtractAudio",
+                        "preferredcodec": "mp3",
+                        "preferredquality": "0",
+                    }
+                ],
+            }
+        )
 
-    # 如果選 1 也盡量使用本機 ffmpeg（合併更穩）
-    if choice == "1":
-        try:
-            ffbin = ensure_ffmpeg()
-            ydl_opts["ffmpeg_location"] = str(ffbin)
-        except Exception:
-            pass  # 找不到就讓 yt-dlp 用內建邏輯/容器下載
+    return options
 
-    print(f"\n👉 下載到：{out_dir}\n")
+
+def simplify_error(exc, logger=None):
+    text_parts = [str(exc)]
+    if logger:
+        text_parts.extend(logger.messages)
+    text = "\n".join(text_parts).lower()
+
+    if isinstance(exc, (requests.ConnectionError, requests.Timeout, URLError)):
+        return "網路連線失敗，請確認網路正常後再試。"
+    if isinstance(exc, HTTPError):
+        return "網站回應失敗，可能是暫時無法連線或影片無法存取。"
+    if "unsupported url" in text or "not a valid url" in text:
+        return "網址格式不正確，請確認你貼的是完整影片網址。"
+    if "private" in text or "login" in text or "sign in" in text:
+        return "這個影片可能需要登入、是私人影片，或目前無法公開存取。"
+    if "copyright" in text or "blocked" in text or "not available" in text:
+        return "影片可能受版權、地區或平台限制保護，無法下載。"
+    if "ffmpeg" in text:
+        return "轉檔工具 ffmpeg 發生問題，請重新開啟程式再試一次。"
+    if "timed out" in text or "timeout" in text:
+        return "連線逾時，可能是網路不穩或網站暫時太忙。"
+    if "403" in text or "forbidden" in text:
+        return "網站拒絕下載，可能是影片權限、版權或防下載限制。"
+    if "404" in text:
+        return "找不到這個影片，請確認網址是否正確。"
+    if isinstance(exc, DownloadError):
+        return "下載失敗。影片可能無法存取、受限制，或網址不正確。"
+
+    return f"發生未預期的錯誤：{exc}"
+
+
+def run_download(download_folder):
+    url = input("\n請貼上 YouTube / bilibili 網址，或直接按 Enter 返回：\n> ").strip()
+    if not url:
+        return
+
+    choice = ask_download_type()
+    if not choice:
+        pause()
+        return
+
+    logger = QuietLogger()
+    progress = ProgressPrinter()
+
     try:
-        with YoutubeDL(ydl_opts) as ydl:
+        options = build_ydl_options(download_folder, choice, logger, progress)
+        print(f"\n下載位置：{download_folder}")
+        print("開始下載，請稍候...")
+        with YoutubeDL(options) as ydl:
             ydl.download([url])
+        print("\n下載完成。")
+        open_folder(download_folder)
+        if ask_yes_no("要結束程式嗎？"):
+            sys.exit(0)
+        return
     except KeyboardInterrupt:
-        print("\n已中止。")
-    except Exception as e:
-        print(f"\n❌ 發生錯誤：{e}")
+        print("\n已取消下載。")
+    except Exception as exc:
+        print(f"\n下載出錯：{simplify_error(exc, logger)}")
+
+    pause()
+
+
+def ask_yes_no(question):
+    while True:
+        answer = input(f"{question} (Y/N)：").strip().lower()
+        if answer in ("y", "yes", "是", "好"):
+            return True
+        if answer in ("n", "no", "否", "不用"):
+            return False
+        print("請輸入 Y 或 N。")
+
+
+def change_download_folder(current_folder):
+    new_folder = choose_download_folder(
+        "請重新選擇存檔位置。程式會在你選的地方建立「下載內容(DOWNLOADER)」。",
+        existing_folder=current_folder,
+    )
+    pause()
+    return new_folder or current_folder
+
+
+def show_menu(download_folder):
+    print("EZGrab 威力加強版")
+    print("=" * 24)
+    print(f"目前下載資料夾：{download_folder}")
+    print()
+    print("1. 下載影片/音樂")
+    print("2. 打開下載資料夾")
+    print("3. 更改資料夾儲存位置")
+    print("4. 離開")
+
+
+def run():
+    if os.name != "nt":
+        print("這個程式目前只支援 Windows。")
+        sys.exit(1)
+
+    download_folder = get_download_folder()
+    if not download_folder:
+        sys.exit(0)
+
+    while True:
+        clear_screen()
+        show_menu(download_folder)
+        choice = input("\n請選擇功能：").strip()
+
+        if choice == "1":
+            run_download(download_folder)
+        elif choice == "2":
+            open_folder(download_folder)
+            time.sleep(0.5)
+        elif choice == "3":
+            download_folder = change_download_folder(download_folder)
+        elif choice == "4":
+            print("再見。")
+            break
+        else:
+            print("選項不正確，請重新選擇。")
+            time.sleep(1)
+
 
 if __name__ == "__main__":
     run()
